@@ -484,13 +484,23 @@ export class GHLApiClient {
         locationId: contactData.locationId || this.config.locationId
       };
 
+      console.log('[GHL API] Creating contact with payload:', JSON.stringify(payload, null, 2));
+      console.log('[GHL API] Using location ID:', payload.locationId);
+      console.log('[GHL API] API endpoint:', `${this.config.baseUrl}/contacts/`);
+
       const response: AxiosResponse<{ contact: GHLContact }> = await this.axiosInstance.post(
         '/contacts/',
         payload
       );
 
+      console.log('[GHL API] Contact created successfully:', JSON.stringify(response.data, null, 2));
       return this.wrapResponse(response.data.contact);
     } catch (error) {
+      console.error('[GHL API] Failed to create contact:', error);
+      if (axios.isAxiosError(error)) {
+        console.error('[GHL API] Error response:', error.response?.data);
+        console.error('[GHL API] Error status:', error.response?.status);
+      }
       throw error;
     }
   }
@@ -608,7 +618,14 @@ export class GHLApiClient {
         payload
       );
 
-      return this.wrapResponse(response.data);
+      // Ensure the response has the expected structure
+      const responseData = response.data || {};
+      const validResponse: GHLSearchContactsResponse = {
+        contacts: Array.isArray(responseData.contacts) ? responseData.contacts : [],
+        total: responseData.total || 0
+      };
+
+      return this.wrapResponse(validResponse);
     } catch (error) {
       const axiosError = error as AxiosError<GHLErrorResponse>;
       process.stderr.write(`[GHL API] Search contacts error: ${JSON.stringify({
@@ -6822,6 +6839,29 @@ export class GHLApiClient {
 
       return this.wrapResponse(response.data);
     } catch (error) {
+      throw error;
+    }
+  }
+
+  /**
+   * Trigger workflow for contact
+   * POST /contacts/{contactId}/workflow/{workflowId}
+   */
+  async triggerWorkflow(params: { workflowId: string; contactId: string }): Promise<GHLApiResponse<any>> {
+    try {
+      console.log('[GHL API] Triggering workflow:', params);
+      
+      const response = await this.axiosInstance.post(
+        `/contacts/${params.contactId}/workflow/${params.workflowId}`
+      );
+
+      console.log('[GHL API] Workflow triggered successfully');
+      return this.wrapResponse(response.data);
+    } catch (error) {
+      console.error('[GHL API] Failed to trigger workflow:', error);
+      if (axios.isAxiosError(error)) {
+        console.error('[GHL API] Workflow error response:', error.response?.data);
+      }
       throw error;
     }
   }

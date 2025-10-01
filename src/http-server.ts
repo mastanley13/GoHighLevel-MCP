@@ -1,6 +1,6 @@
 /**
  * GoHighLevel MCP HTTP Server
- * HTTP version for ChatGPT web integration
+ * HTTP version for ChatGPT and ElevenLabs web integration
  */
 
 import express from 'express';
@@ -115,16 +115,16 @@ class GHLMCPHttpServer {
    * Setup Express middleware and configuration
    */
   private setupExpress(): void {
-    // Enable CORS for ChatGPT integration
+    // Enable CORS for ChatGPT and ElevenLabs integration
     this.app.use(cors({
-      origin: ['https://chatgpt.com', 'https://chat.openai.com', 'http://localhost:*'],
+      origin: '*',
       methods: ['GET', 'POST', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
-      credentials: true
+      credentials: false
     }));
 
-    // Parse JSON requests
-    this.app.use(express.json());
+    // JSON parsing for webhook routes only
+    this.app.use('/webhook', express.json());
 
     // Request logging
     this.app.use((req, res, next) => {
@@ -297,14 +297,39 @@ class GHLMCPHttpServer {
    */
   private setupRoutes(): void {
     // Health check endpoint
-    this.app.get('/health', (req, res) => {
-      res.json({ 
-        status: 'healthy',
-        server: 'ghl-mcp-server',
-        version: '1.0.0',
-        timestamp: new Date().toISOString(),
-        tools: this.getToolsCount()
-      });
+    this.app.get('/health', async (req, res) => {
+      try {
+        // Test GHL API connection
+        const testResponse = await this.ghlClient.getLocationById(this.ghlClient.getConfig().locationId);
+        
+        res.json({ 
+          status: 'healthy',
+          server: 'ghl-mcp-server',
+          version: '1.0.0',
+          timestamp: new Date().toISOString(),
+          tools: this.getToolsCount(),
+          ghl: {
+            connected: testResponse.success,
+            locationId: this.ghlClient.getConfig().locationId,
+            locationName: testResponse.data?.location?.name || 'Unknown',
+            baseUrl: this.ghlClient.getConfig().baseUrl
+          }
+        });
+      } catch (error) {
+        res.json({ 
+          status: 'unhealthy',
+          server: 'ghl-mcp-server',
+          version: '1.0.0',
+          timestamp: new Date().toISOString(),
+          tools: this.getToolsCount(),
+          ghl: {
+            connected: false,
+            error: error instanceof Error ? error.message : 'Unknown error',
+            locationId: this.ghlClient.getConfig().locationId,
+            baseUrl: this.ghlClient.getConfig().baseUrl
+          }
+        });
+      }
     });
 
     // MCP capabilities endpoint
@@ -350,27 +375,31 @@ class GHLMCPHttpServer {
       }
     });
 
-    // SSE endpoint for ChatGPT MCP connection
+    // SSE endpoint for MCP connection (works for both ChatGPT and ElevenLabs)
     const handleSSE = async (req: express.Request, res: express.Response) => {
       const sessionId = req.query.sessionId || 'unknown';
-      console.log(`[GHL MCP HTTP] New SSE connection from: ${req.ip}, sessionId: ${sessionId}, method: ${req.method}`);
+      const isElevenLabs = req.url?.includes('/elevenlabs') || req.headers['user-agent']?.includes('python-httpx');
+      const client = isElevenLabs ? 'ElevenLabs' : 'Claude/ChatGPT';
+      console.log(`[${client} MCP] New SSE connection from: ${req.ip}, sessionId: ${sessionId}, method: ${req.method}, url: ${req.url}`);
       
       try {
-        // Create SSE transport (this will set the headers)
+        // Create SSE transport - always use '/sse' as the path for consistency
         const transport = new SSEServerTransport('/sse', res);
         
         // Connect MCP server to transport
         await this.server.connect(transport);
         
-        console.log(`[GHL MCP HTTP] SSE connection established for session: ${sessionId}`);
+        console.log(`[${client} MCP] SSE connection established for session: ${sessionId}`);
+        console.log(`[${client} MCP] Available tools: ${this.getToolsCount().total}`);
         
         // Handle client disconnect
         req.on('close', () => {
-          console.log(`[GHL MCP HTTP] SSE connection closed for session: ${sessionId}`);
+          console.log(`[${client} MCP] SSE connection closed for session: ${sessionId}`);
         });
         
       } catch (error) {
-        console.error(`[GHL MCP HTTP] SSE connection error for session ${sessionId}:`, error);
+        console.error(`[${client} MCP] SSE connection error for session ${sessionId}:`, error);
+        console.error(`[${client} MCP] Error details:`, error instanceof Error ? error.stack : error);
         
         // Only send error response if headers haven't been sent yet
         if (!res.headersSent) {
@@ -382,9 +411,547 @@ class GHLMCPHttpServer {
       }
     };
 
-    // Handle both GET and POST for SSE (MCP protocol requirements)
-    this.app.get('/sse', handleSSE);
-    this.app.post('/sse', handleSSE);
+    // Enhanced debug logging for MCP messages
+    const logMCPMessage = (direction: string, client: string, message: any, sessionId: string) => {
+      console.log(`[${client} MCP ${direction}] Session: ${sessionId}`);
+      console.log(`[${client} MCP ${direction}] Message:`, JSON.stringify(message, null, 2));
+    };
+
+    // Enhanced SSE handler with detailed MCP logging
+    const handleSSEWithLogging = async (req: express.Request, res: express.Response) => {
+      const sessionId = req.query.sessionId || 'unknown';
+      const isElevenLabs = req.url?.includes('/elevenlabs') || req.headers['user-agent']?.includes('python-httpx');
+      const client = isElevenLabs ? 'ElevenLabs' : 'Claude/ChatGPT';
+
+      console.log(`[${client} MCP] New SSE connection from: ${req.ip}, sessionId: ${sessionId}, method: ${req.method}, url: ${req.url}`);
+      
+      try {
+        // IMMEDIATELY create and connect the transport so it can handle the request
+        // The SSEServerTransport needs to set up its own event handlers on the request
+        const transport = new SSEServerTransport('/sse', res);
+        
+        // Add message interceptors for detailed logging BEFORE connecting
+        const originalSend = transport.send.bind(transport);
+        transport.send = (message: any) => {
+          console.log(`[${client} MCP SEND] Message:`, JSON.stringify(message, null, 2));
+          return originalSend(message);
+        };
+
+        // Connect MCP server to transport IMMEDIATELY
+        // This allows the transport to handle the POST body
+        await this.server.connect(transport);
+        
+        console.log(`[${client} MCP] SSE connection established for session: ${sessionId}`);
+        console.log(`[${client} MCP] Available tools: ${this.getToolsCount().total}`);
+
+        // Handle client disconnect
+        req.on('close', () => {
+          console.log(`[${client} MCP] SSE connection closed for session: ${sessionId}`);
+        });
+
+      } catch (error) {
+        console.error(`[${client} MCP] SSE connection error for session ${sessionId}:`, error);
+        console.error(`[${client} MCP] Error details:`, error instanceof Error ? error.stack : error);
+
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to establish SSE connection' });
+        } else {
+          res.end();
+        }
+      }
+    };
+
+    // Store active MCP transports - use both session ID and a simple counter for fallback
+    const activeTransports = new Map<string, any>();
+    const transportsByIndex = new Map<number, any>();
+    let transportIndex = 0;
+    
+    // Handle GET for SSE connection establishment
+    this.app.get('/sse', async (req, res) => {
+      const sessionId = req.query.sessionId || 'unknown';
+      const isElevenLabs = req.headers['user-agent']?.includes('python-httpx');
+      const client = isElevenLabs ? 'ElevenLabs' : 'Claude/ChatGPT';
+      const currentIndex = transportIndex++;
+      
+      console.log(`[${client} MCP] Establishing SSE connection #${currentIndex} for session: ${sessionId}`);
+      
+      // Create SSE transport and connect MCP server
+      const transport = new SSEServerTransport('/sse', res);
+      
+      // Add message interceptors for logging
+      const originalSend = transport.send.bind(transport);
+      transport.send = (message: any) => {
+        // Log concisely for tools/list responses to avoid rate limits
+        if (message.result?.tools && Array.isArray(message.result.tools)) {
+          console.log(`[${client} MCP SEND] Session: ${sessionId}`);
+          console.log(`[${client} MCP SEND] tools/list response with ${message.result.tools.length} tools`);
+          // Log just tool names, not full schemas
+          const toolNames = message.result.tools.map((t: any) => t.name).slice(0, 10);
+          console.log(`[${client} MCP SEND] First 10 tools:`, toolNames.join(', '));
+        } else {
+          console.log(`[${client} MCP SEND] Session: ${sessionId}`);
+          console.log(`[${client} MCP SEND] Message:`, JSON.stringify(message, null, 2));
+        }
+        return originalSend(message);
+      };
+      
+      // Connect MCP server to transport
+      await this.server.connect(transport);
+      
+      // Store the transport multiple ways for robust lookup
+      activeTransports.set(sessionId.toString(), transport);
+      transportsByIndex.set(currentIndex, transport);
+      // Also store by IP for ElevenLabs (they might use same IP for GET/POST)
+      if (req.ip) {
+        activeTransports.set(`ip:${req.ip}`, transport);
+      }
+      
+      console.log(`[${client} MCP] SSE connection established for session: ${sessionId}, index: ${currentIndex}`);
+      console.log(`[${client} MCP] Available tools: ${this.getToolsCount().total}`);
+      console.log(`[${client} MCP] Active transports: ${activeTransports.size}`);
+      
+      // Clean up on disconnect
+      req.on('close', () => {
+        console.log(`[${client} MCP] SSE connection closed for session: ${sessionId}`);
+        activeTransports.delete(sessionId.toString());
+        transportsByIndex.delete(currentIndex);
+        if (req.ip) {
+          activeTransports.delete(`ip:${req.ip}`);
+        }
+      });
+    });
+    
+    // Handle POST for MCP messages
+    this.app.post('/sse', express.json(), async (req, res) => {
+      const sessionId = req.query.sessionId || 'unknown';
+      const isElevenLabs = req.headers['user-agent']?.includes('python-httpx');
+      const client = isElevenLabs ? 'ElevenLabs' : 'Claude/ChatGPT';
+      
+      console.log(`[${client} MCP] POST message received for session: ${sessionId}`);
+      // Log request concisely
+      if (req.body?.method === 'tools/list') {
+        console.log(`[${client} MCP] POST body: tools/list request`);
+      } else {
+        console.log(`[${client} MCP] POST body:`, JSON.stringify(req.body, null, 2));
+      }
+      
+      if (req.body) {
+        // Skip detailed logging for tools/list to avoid rate limits
+        if (req.body?.method !== 'tools/list') {
+          logMCPMessage('RECV', client, req.body, sessionId.toString());
+        }
+        
+        // Try to find the transport - ElevenLabs might not send matching session IDs
+        let transport = activeTransports.get(sessionId.toString());
+        
+        // If not found by session ID, try by IP
+        if (!transport && req.ip) {
+          transport = activeTransports.get(`ip:${req.ip}`);
+          if (transport) {
+            console.log(`[${client} MCP] Found transport by IP: ${req.ip}`);
+          }
+        }
+        
+        // If still not found, use the most recent transport (last resort)
+        if (!transport && transportsByIndex.size > 0) {
+          const lastIndex = Math.max(...Array.from(transportsByIndex.keys()));
+          transport = transportsByIndex.get(lastIndex);
+          if (transport) {
+            console.log(`[${client} MCP] Using most recent transport (index: ${lastIndex})`);
+          }
+        }
+        
+        if (transport) {
+          // The transport should handle the message internally
+          // Since we can't directly send to the server, we'll send a manual response for now
+          if (req.body.method === 'initialize') {
+            // Use the client's requested protocol version if we support it
+            const clientVersion = req.body.params?.protocolVersion || '2024-11-05';
+            const supportedVersions = ['2024-11-05', '2025-03-26'];
+            const protocolVersion = supportedVersions.includes(clientVersion) ? clientVersion : '2024-11-05';
+            
+            const response = {
+              jsonrpc: '2.0',
+              id: req.body.id,
+              result: {
+                protocolVersion: protocolVersion,
+                capabilities: {
+                  tools: {}
+                },
+                serverInfo: {
+                  name: 'ghl-mcp-server',
+                  version: '1.0.0'
+                }
+              }
+            };
+            // Send response through SSE
+            transport.send(response);
+            console.log(`[${client} MCP] Sent initialize response with protocol version: ${protocolVersion}`);
+          } else if (req.body.method === 'tools/list') {
+            const tools = this.getAllToolDefinitions();
+            const response = {
+              jsonrpc: '2.0',
+              id: req.body.id,
+              result: {
+                tools: tools
+              }
+            };
+            transport.send(response);
+            console.log(`[${client} MCP] Sent tools/list response with ${tools.length} tools`);
+          } else if (req.body.method === 'tools/call') {
+            // Handle tool execution
+            const { name, arguments: args } = req.body.params || {};
+            console.log(`[${client} MCP] Tool call requested: ${name}`);
+            console.log(`[${client} MCP] Tool arguments:`, JSON.stringify(args, null, 2));
+            
+            try {
+              // Execute the tool using the existing handlers
+              const result = await this.executeToolCall(name, args);
+              console.log(`[${client} MCP] Tool execution result:`, JSON.stringify(result, null, 2));
+              const response = {
+                jsonrpc: '2.0',
+                id: req.body.id,
+                result: {
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify(result, null, 2)
+                    }
+                  ]
+                }
+              };
+              transport.send(response);
+              console.log(`[${client} MCP] Tool call successful: ${name}`);
+            } catch (error) {
+              const errorResponse = {
+                jsonrpc: '2.0',
+                id: req.body.id,
+                error: {
+                  code: -32603,
+                  message: error instanceof Error ? error.message : 'Tool execution failed'
+                }
+              };
+              transport.send(errorResponse);
+              console.error(`[${client} MCP] Tool call failed: ${name}`, error);
+            }
+          }
+        } else {
+          console.error(`[${client} MCP] No transport found for session: ${sessionId}`);
+        }
+        
+        // Acknowledge the POST request
+        res.status(200).json({ status: 'received' });
+      } else {
+        res.status(400).json({ error: 'No body received' });
+      }
+    });
+
+    // ElevenLabs MCP endpoint - Same pattern as /sse
+    this.app.get('/elevenlabs', async (req, res) => {
+      const sessionId = req.query.sessionId || 'unknown';
+      const client = 'ElevenLabs';
+      const currentIndex = transportIndex++;
+      
+      console.log(`[${client} MCP] Establishing SSE connection #${currentIndex} for session: ${sessionId}`);
+      
+      // Create SSE transport and connect MCP server
+      const transport = new SSEServerTransport('/sse', res);
+      
+      // Add message interceptors for logging
+      const originalSend = transport.send.bind(transport);
+      transport.send = (message: any) => {
+        // Log concisely for tools/list responses to avoid rate limits
+        if (message.result?.tools && Array.isArray(message.result.tools)) {
+          console.log(`[${client} MCP SEND] Session: ${sessionId}`);
+          console.log(`[${client} MCP SEND] tools/list response with ${message.result.tools.length} tools`);
+          // Log just tool names, not full schemas
+          const toolNames = message.result.tools.map((t: any) => t.name).slice(0, 10);
+          console.log(`[${client} MCP SEND] First 10 tools:`, toolNames.join(', '));
+        } else {
+          console.log(`[${client} MCP SEND] Session: ${sessionId}`);
+          console.log(`[${client} MCP SEND] Message:`, JSON.stringify(message, null, 2));
+        }
+        return originalSend(message);
+      };
+      
+      // Connect MCP server to transport
+      await this.server.connect(transport);
+      
+      // Store the transport multiple ways for robust lookup
+      activeTransports.set(sessionId.toString(), transport);
+      transportsByIndex.set(currentIndex, transport);
+      if (req.ip) {
+        activeTransports.set(`ip:${req.ip}`, transport);
+      }
+      
+      console.log(`[${client} MCP] SSE connection established for session: ${sessionId}, index: ${currentIndex}`);
+      console.log(`[${client} MCP] Available tools: ${this.getToolsCount().total}`);
+      console.log(`[${client} MCP] Active transports: ${activeTransports.size}`);
+      
+      // Clean up on disconnect
+      req.on('close', () => {
+        console.log(`[${client} MCP] SSE connection closed for session: ${sessionId}`);
+        activeTransports.delete(sessionId.toString());
+        transportsByIndex.delete(currentIndex);
+        if (req.ip) {
+          activeTransports.delete(`ip:${req.ip}`);
+        }
+      });
+    });
+    
+    this.app.post('/elevenlabs', express.json(), async (req, res) => {
+      const sessionId = req.query.sessionId || 'unknown';
+      const client = 'ElevenLabs';
+      
+      console.log(`[${client} MCP] POST message received for session: ${sessionId}`);
+      // Log request concisely
+      if (req.body?.method === 'tools/list') {
+        console.log(`[${client} MCP] POST body: tools/list request`);
+      } else {
+        console.log(`[${client} MCP] POST body:`, JSON.stringify(req.body, null, 2));
+      }
+      
+      if (req.body) {
+        // Skip detailed logging for tools/list to avoid rate limits
+        if (req.body?.method !== 'tools/list') {
+          logMCPMessage('RECV', client, req.body, sessionId.toString());
+        }
+        
+        // Try to find the transport - ElevenLabs might not send matching session IDs
+        let transport = activeTransports.get(sessionId.toString());
+        
+        // If not found by session ID, try by IP
+        if (!transport && req.ip) {
+          transport = activeTransports.get(`ip:${req.ip}`);
+          if (transport) {
+            console.log(`[${client} MCP] Found transport by IP: ${req.ip}`);
+          }
+        }
+        
+        // If still not found, use the most recent transport (last resort)
+        if (!transport && transportsByIndex.size > 0) {
+          const lastIndex = Math.max(...Array.from(transportsByIndex.keys()));
+          transport = transportsByIndex.get(lastIndex);
+          if (transport) {
+            console.log(`[${client} MCP] Using most recent transport (index: ${lastIndex})`);
+          }
+        }
+        
+        if (transport) {
+          if (req.body.method === 'initialize') {
+            // Use the client's requested protocol version if we support it
+            const clientVersion = req.body.params?.protocolVersion || '2024-11-05';
+            const supportedVersions = ['2024-11-05', '2025-03-26'];
+            const protocolVersion = supportedVersions.includes(clientVersion) ? clientVersion : '2024-11-05';
+            
+            const response = {
+              jsonrpc: '2.0',
+              id: req.body.id,
+              result: {
+                protocolVersion: protocolVersion,
+                capabilities: {
+                  tools: {}
+                },
+                serverInfo: {
+                  name: 'ghl-mcp-server',
+                  version: '1.0.0'
+                }
+              }
+            };
+            transport.send(response);
+            console.log(`[${client} MCP] Sent initialize response with protocol version: ${protocolVersion}`);
+          } else if (req.body.method === 'tools/list') {
+            const tools = this.getAllToolDefinitions();
+            const response = {
+              jsonrpc: '2.0',
+              id: req.body.id,
+              result: {
+                tools: tools
+              }
+            };
+            transport.send(response);
+            console.log(`[${client} MCP] Sent tools/list response with ${tools.length} tools`);
+          } else if (req.body.method === 'tools/call') {
+            // Handle tool execution
+            const { name, arguments: args } = req.body.params || {};
+            console.log(`[${client} MCP] Tool call requested: ${name}`);
+            console.log(`[${client} MCP] Tool arguments:`, JSON.stringify(args, null, 2));
+            
+            try {
+              // Execute the tool using the existing handlers
+              const result = await this.executeToolCall(name, args);
+              console.log(`[${client} MCP] Tool execution result:`, JSON.stringify(result, null, 2));
+              const response = {
+                jsonrpc: '2.0',
+                id: req.body.id,
+                result: {
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify(result, null, 2)
+                    }
+                  ]
+                }
+              };
+              transport.send(response);
+              console.log(`[${client} MCP] Tool call successful: ${name}`);
+            } catch (error) {
+              const errorResponse = {
+                jsonrpc: '2.0',
+                id: req.body.id,
+                error: {
+                  code: -32603,
+                  message: error instanceof Error ? error.message : 'Tool execution failed'
+                }
+              };
+              transport.send(errorResponse);
+              console.error(`[${client} MCP] Tool call failed: ${name}`, error);
+            }
+          }
+        } else {
+          console.error(`[${client} MCP] No transport found for session: ${sessionId}`);
+        }
+        
+        res.status(200).json({ status: 'received' });
+      } else {
+        res.status(400).json({ error: 'No body received' });
+      }
+    });
+
+    // Buffer test endpoint - try different approaches
+    this.app.post('/test-buffer', express.text({ type: 'application/json' }), (req, res) => {
+      console.log(`[Buffer Test] Body type:`, typeof req.body);
+      console.log(`[Buffer Test] Raw body:`, req.body);
+      console.log(`[Buffer Test] String body:`, String(req.body));
+      
+      res.json({ 
+        received: true, 
+        type: typeof req.body,
+        content: String(req.body)
+      });
+    });
+
+    // ElevenLabs debug endpoint to understand the protocol
+    this.app.all('/elevenlabs-debug', (req, res) => {
+      console.log(`[ElevenLabs Debug] ${req.method} request`);
+      console.log(`[ElevenLabs Debug] Headers:`, JSON.stringify(req.headers, null, 2));
+      console.log(`[ElevenLabs Debug] Query:`, req.query);
+      console.log(`[ElevenLabs Debug] URL:`, req.url);
+      
+      if (req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk.toString();
+        });
+        req.on('end', () => {
+          console.log(`[ElevenLabs Debug] Body:`, body);
+          res.json({ status: 'debug', received: body });
+        });
+      } else {
+        // For GET requests, set up SSE
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          'Access-Control-Allow-Origin': '*'
+        });
+        
+        // Send a test message
+        res.write(`data: {"type": "debug", "message": "ElevenLabs debug endpoint connected"}\n\n`);
+        
+        // Log any incoming data
+        req.on('data', (chunk) => {
+          console.log(`[ElevenLabs Debug] Received data on GET:`, chunk.toString());
+        });
+        
+        req.on('close', () => {
+          console.log(`[ElevenLabs Debug] Connection closed`);
+        });
+      }
+    });
+
+    // Webhook handler for GHL contact updates
+    this.app.post('/webhook/update-contact', async (req, res) => {
+      try {
+        const { contactId, customFields, tags } = req.body;
+        console.log(`[Contact Update Webhook] Updating contact ${contactId}`);
+        
+        const updateData: any = {};
+        if (customFields) updateData.customFields = customFields;
+        if (tags) updateData.tags = tags;
+        
+        const result = await this.contactTools.executeTool('update_contact', {
+          contactId: contactId,
+          ...updateData
+        });
+        
+        console.log(`[Contact Update Webhook] Success:`, result);
+        res.json({ success: true, result: result });
+      } catch (error) {
+        console.error(`[Contact Update Webhook] Error:`, error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Update failed' });
+      }
+    });
+
+    // Webhook handlers for GHL verification workflow
+    this.app.post('/webhook/code-sent', async (req, res) => {
+      const { contactId, code, email, phone, method } = req.body;
+      const recipient = email || phone || 'unknown';
+      console.log(`[Verification Webhook] Code sent via ${method} to ${recipient} for contact ${contactId}`);
+      res.json({ received: true, method: method });
+    });
+
+    this.app.post('/webhook/verified', async (req, res) => {
+      const { contactId, email, phone, status, method } = req.body;
+      const recipient = email || phone || 'unknown';
+      console.log(`[Verification Webhook] ${method} verified: ${recipient} (${contactId})`);
+      res.json({ 
+        received: true,
+        message: 'Verification successful',
+        method: method
+      });
+    });
+
+    this.app.post('/webhook/verification-failed', async (req, res) => {
+      const { contactId, email, phone, reason, method } = req.body;
+      const recipient = email || phone || 'unknown';
+      console.log(`[Verification Webhook] ${method} verification failed for ${recipient}: ${reason}`);
+      res.json({ 
+        received: true,
+        message: 'Verification failed',
+        method: method,
+        reason: reason
+      });
+    });
+
+    // Debug endpoint for calendar testing
+    this.app.get('/debug/test-calendar/:calendarId', async (req, res) => {
+      try {
+        const calendarId = req.params.calendarId;
+        console.log(`[DEBUG] Testing calendar access: ${calendarId}`);
+        
+        // Use existing calendar tools to test access
+        // Test free slots functionality  
+        const testResult = await this.calendarTools.executeTool('get_free_slots', {
+          calendarId: calendarId,
+          startDate: '2025-09-25',
+          endDate: '2025-09-25',
+          timezone: 'Asia/Singapore'
+        });
+        
+        res.json({
+          success: true,
+          calendarId: calendarId,
+          testResult: testResult
+        });
+      } catch (error: any) {
+        console.error(`[DEBUG] Calendar test failed:`, error.message);
+        res.status(500).json({
+          error: error.message,
+          details: error.stack
+        });
+      }
+    });
 
     // Root endpoint with server info
     this.app.get('/', (req, res) => {
@@ -396,12 +963,183 @@ class GHLMCPHttpServer {
           health: '/health',
           capabilities: '/capabilities',
           tools: '/tools',
-          sse: '/sse'
+          sse: '/sse',
+          elevenlabs: '/elevenlabs'
         },
         tools: this.getToolsCount(),
         documentation: 'https://github.com/your-repo/ghl-mcp-server'
       });
     });
+  }
+
+  /**
+   * Execute a tool call
+   */
+  private async executeToolCall(name: string, args: any) {
+    // Route to appropriate tool handler based on tool name
+    if (this.isContactTool(name)) {
+      return await this.contactTools.executeTool(name, args || {});
+    } else if (this.isConversationTool(name)) {
+      return await this.conversationTools.executeTool(name, args || {});
+    } else if (this.isBlogTool(name)) {
+      return await this.blogTools.executeTool(name, args || {});
+    } else if (this.isOpportunityTool(name)) {
+      return await this.opportunityTools.executeTool(name, args || {});
+    } else if (this.isCalendarTool(name)) {
+      return await this.calendarTools.executeTool(name, args || {});
+    } else if (this.isEmailTool(name)) {
+      return await this.emailTools.executeTool(name, args || {});
+    } else if (this.isLocationTool(name)) {
+      return await this.locationTools.executeTool(name, args || {});
+    } else if (this.isEmailISVTool(name)) {
+      return await this.emailISVTools.executeTool(name, args || {});
+    } else if (this.isSocialMediaTool(name)) {
+      return await this.socialMediaTools.executeTool(name, args || {});
+    } else if (this.isMediaTool(name)) {
+      return await this.mediaTools.executeTool(name, args || {});
+    } else if (this.isObjectTool(name)) {
+      return await this.objectTools.executeTool(name, args || {});
+    } else if (this.isAssociationTool(name)) {
+      return await this.associationTools.executeAssociationTool(name, args || {});
+    } else if (this.isCustomFieldV2Tool(name)) {
+      return await this.customFieldV2Tools.executeCustomFieldV2Tool(name, args || {});
+    } else if (this.isWorkflowTool(name)) {
+      return await this.workflowTools.executeWorkflowTool(name, args || {});
+    } else if (this.isSurveyTool(name)) {
+      return await this.surveyTools.executeSurveyTool(name, args || {});
+    } else if (this.isStoreTool(name)) {
+      return await this.storeTools.executeStoreTool(name, args || {});
+    } else if (this.isProductsTool(name)) {
+      return await this.productsTools.executeProductsTool(name, args || {});
+    } else {
+      throw new Error(`Unknown tool: ${name}`);
+    }
+  }
+
+  /**
+   * Get all tool definitions for ElevenLabs
+   */
+  private getAllToolDefinitions() {
+    const contactTools = this.contactTools.getToolDefinitions();
+    const conversationTools = this.conversationTools.getToolDefinitions();
+    const blogTools = this.blogTools.getToolDefinitions();
+    const opportunityTools = this.opportunityTools.getToolDefinitions();
+    const calendarTools = this.calendarTools.getToolDefinitions();
+    const emailTools = this.emailTools.getToolDefinitions();
+    const locationTools = this.locationTools.getToolDefinitions();
+    const emailISVTools = this.emailISVTools.getToolDefinitions();
+    const socialMediaTools = this.socialMediaTools.getTools();
+    const mediaTools = this.mediaTools.getToolDefinitions();
+    const objectTools = this.objectTools.getToolDefinitions();
+    const associationTools = this.associationTools.getTools();
+    const customFieldV2Tools = this.customFieldV2Tools.getTools();
+    const workflowTools = this.workflowTools.getTools();
+    const surveyTools = this.surveyTools.getTools();
+    const storeTools = this.storeTools.getTools();
+    const productsTools = this.productsTools.getTools();
+    
+    return [
+      ...contactTools,
+      ...conversationTools,
+      ...blogTools,
+      ...opportunityTools,
+      ...calendarTools,
+      ...emailTools,
+      ...locationTools,
+      ...emailISVTools,
+      ...socialMediaTools,
+      ...mediaTools,
+      ...objectTools,
+      ...associationTools,
+      ...customFieldV2Tools,
+      ...workflowTools,
+      ...surveyTools,
+      ...storeTools,
+      ...productsTools
+    ];
+  }
+
+  /**
+   * Handle tool call for ElevenLabs
+   */
+  private async handleElevenLabsToolCall(message: any, res: express.Response) {
+    try {
+      const { name, arguments: args } = message.params;
+      console.log(`[ElevenLabs MCP] Executing tool: ${name}`);
+
+      let result: any;
+
+      // Route to appropriate tool handler (same logic as main server)
+      if (this.isContactTool(name)) {
+        result = await this.contactTools.executeTool(name, args || {});
+      } else if (this.isConversationTool(name)) {
+        result = await this.conversationTools.executeTool(name, args || {});
+      } else if (this.isBlogTool(name)) {
+        result = await this.blogTools.executeTool(name, args || {});
+      } else if (this.isOpportunityTool(name)) {
+        result = await this.opportunityTools.executeTool(name, args || {});
+      } else if (this.isCalendarTool(name)) {
+        result = await this.calendarTools.executeTool(name, args || {});
+      } else if (this.isEmailTool(name)) {
+        result = await this.emailTools.executeTool(name, args || {});
+      } else if (this.isLocationTool(name)) {
+        result = await this.locationTools.executeTool(name, args || {});
+      } else if (this.isEmailISVTool(name)) {
+        result = await this.emailISVTools.executeTool(name, args || {});
+      } else if (this.isSocialMediaTool(name)) {
+        result = await this.socialMediaTools.executeTool(name, args || {});
+      } else if (this.isMediaTool(name)) {
+        result = await this.mediaTools.executeTool(name, args || {});
+      } else if (this.isObjectTool(name)) {
+        result = await this.objectTools.executeTool(name, args || {});
+      } else if (this.isAssociationTool(name)) {
+        result = await this.associationTools.executeAssociationTool(name, args || {});
+      } else if (this.isCustomFieldV2Tool(name)) {
+        result = await this.customFieldV2Tools.executeCustomFieldV2Tool(name, args || {});
+      } else if (this.isWorkflowTool(name)) {
+        result = await this.workflowTools.executeWorkflowTool(name, args || {});
+      } else if (this.isSurveyTool(name)) {
+        result = await this.surveyTools.executeSurveyTool(name, args || {});
+      } else if (this.isStoreTool(name)) {
+        result = await this.storeTools.executeStoreTool(name, args || {});
+      } else if (this.isProductsTool(name)) {
+        result = await this.productsTools.executeProductsTool(name, args || {});
+      } else {
+        throw new Error(`Unknown tool: ${name}`);
+      }
+
+      // Send success response
+      const response = {
+        jsonrpc: '2.0',
+        id: message.id,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(result, null, 2)
+            }
+          ]
+        }
+      };
+
+      res.write(`data: ${JSON.stringify(response)}\n\n`);
+      console.log(`[ElevenLabs MCP] Tool ${name} executed successfully`);
+
+    } catch (error) {
+      console.error(`[ElevenLabs MCP] Error executing tool:`, error);
+      
+      // Send error response
+      const errorResponse = {
+        jsonrpc: '2.0',
+        id: message.id,
+        error: {
+          code: -32603,
+          message: `Tool execution failed: ${error instanceof Error ? error.message : String(error)}`
+        }
+      };
+
+      res.write(`data: ${JSON.stringify(errorResponse)}\n\n`);
+    }
   }
 
   /**
@@ -454,6 +1192,9 @@ class GHLMCPHttpServer {
       // Basic Contact Management
       'create_contact', 'search_contacts', 'get_contact', 'update_contact',
       'add_contact_tags', 'remove_contact_tags', 'delete_contact',
+      // OTP/Verification Tools (Updated)
+      'start_email_verification', 'start_sms_verification', 'start_whatsapp_verification',
+      'verify_code', 'resend_verification_code', 'check_verification_status',
       // Task Management
       'get_contact_tasks', 'create_contact_task', 'get_contact_task', 'update_contact_task',
       'delete_contact_task', 'update_task_completion',
@@ -695,8 +1436,9 @@ class GHLMCPHttpServer {
         console.log('✅ GoHighLevel MCP HTTP Server started successfully!');
         console.log(`🌐 Server running on: http://0.0.0.0:${this.port}`);
         console.log(`🔗 SSE Endpoint: http://0.0.0.0:${this.port}/sse`);
+        console.log(`🔗 ElevenLabs Endpoint: http://0.0.0.0:${this.port}/elevenlabs`);
         console.log(`📋 Tools Available: ${this.getToolsCount().total}`);
-        console.log('🎯 Ready for ChatGPT integration!');
+        console.log('🎯 Ready for ChatGPT and ElevenLabs integration!');
         console.log('=========================================');
       });
       
