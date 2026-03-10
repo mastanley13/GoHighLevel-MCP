@@ -111,9 +111,13 @@ export class EmailTools {
             previewText: {
               type: 'string',
               description: 'The updated preview text for the template.'
+            },
+            updated_by: {
+              type: 'string',
+              description: 'The identifier of the user or system making the update.'
             }
           },
-          required: ['templateId', 'html']
+          required: ['templateId', 'html', 'updated_by']
         }
       },
       {
