@@ -454,12 +454,17 @@ export class SocialMediaTools {
 
   private async getSocialAccounts(params: MCPGetAccountsParams) {
     const response = await this.ghlClient.getSocialAccounts();
-    
+    // GHL API returns { results: { accounts, groups }, ... }; defensive fallback
+    // also handles the legacy/typed shape { accounts, groups } at root.
+    const data: any = response.data;
+    const accounts = data?.results?.accounts ?? data?.accounts ?? [];
+    const groups = data?.results?.groups ?? data?.groups ?? [];
+
     return {
       success: true,
-      accounts: response.data?.accounts || [],
-      groups: response.data?.groups || [],
-      message: `Retrieved ${response.data?.accounts?.length || 0} social media accounts and ${response.data?.groups?.length || 0} groups`
+      accounts,
+      groups,
+      message: `Retrieved ${accounts.length} social media accounts and ${groups.length} groups`
     };
   }
 
