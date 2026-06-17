@@ -384,11 +384,13 @@ export class SocialMediaTools {
       postType: params.postType
     });
 
+    const posts = response.data?.results?.posts || response.data?.posts || [];
+    const count = response.data?.results?.total ?? response.data?.count ?? posts.length;
     return {
       success: true,
-      posts: response.data?.posts || [],
-      count: response.data?.count || 0,
-      message: `Found ${response.data?.count || 0} social media posts`
+      posts,
+      count,
+      message: `Found ${count} social media posts`
     };
   }
 
