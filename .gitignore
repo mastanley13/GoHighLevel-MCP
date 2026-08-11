@@ -52,3 +52,16 @@ pids/
 tmp/
 temp/ 
 .vercel
+
+# Credentials, never commit. This repo's remote is a PUBLIC fork
+# (appressman/GoHighLevel-MCP), so a stray `git add -A` here publishes secrets.
+# CREDENTIALS.md sat untracked and unguarded from before 2026-08-11; it was
+# never committed (verified against full history on all branches), so this is a
+# guard rather than a cleanup.
+CREDENTIALS.md
+credentials.md
+*.credentials
+*credentials*.json
+secrets*
+*.pem
+*.key

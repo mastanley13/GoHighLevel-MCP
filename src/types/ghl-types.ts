@@ -2689,8 +2689,12 @@ export interface GHLAttachTikTokAccountRequest {
 
 // Response Interfaces
 export interface GHLSearchPostsResponse {
-  posts: GHLSocialPost[];
-  count: number;
+  posts?: GHLSocialPost[];
+  count?: number;
+  results?: {
+    posts: GHLSocialPost[];
+    total: number;
+  };
 }
 
 export interface GHLGetPostResponse {
